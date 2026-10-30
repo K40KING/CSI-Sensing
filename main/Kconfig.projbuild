@@ -1,0 +1,21 @@
+menu "Enterprise Wi-Fi Configuration"
+
+    config ENT_WIFI_SSID
+        string "Enterprise WiFi SSID"
+        default "eduroam"
+        help
+            SSID for the enterprise Wi-Fi network.
+
+    config ENT_WIFI_USERNAME
+        string "Enterprise WiFi Username / Identity"
+        default "your_username"
+        help
+            Username or identity for WPA2/WPA3-Enterprise authentication.
+
+    config ENT_WIFI_PASSWORD
+        string "Enterprise WiFi Password"
+        default "your_password"
+        help
+            Password for the enterprise Wi-Fi network.
+
+endmenu
