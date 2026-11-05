@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PulseSpace | Verizon Smart Campus RF Sensing</title>
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  
+  <style>
+    body { font-family: 'Plus Jakarta Sans', sans-serif; }
+    .mono { font-family: 'JetBrains Mono', monospace; }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-slate-100 min-h-screen flex flex-col selection:bg-rose-500 selection:text-white">
+
+  <!-- TOP NAVIGATION BAR -->
+  <header class="border-b border-slate-800 bg-[#0f172a]/95 backdrop-blur-md sticky top-0 z-50 px-6 py-3 flex items-center justify-between">
+    <div class="flex items-center space-x-3.5">
+      <!-- Radar Logo -->
+      <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-rose-600 to-orange-500 flex items-center justify-center shadow-lg shadow-rose-900/40">
+        <svg class="w-5 h-5 text-white animate-spin-slow" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="10" stroke-width="2" stroke-dasharray="4 4"/>
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 2a10 10 0 0 1 10 10" />
+        </svg>
+      </div>
+      <div>
+        <div class="flex items-center space-x-2">
+          <span class="text-xl font-extrabold tracking-tight text-white">PulseSpace</span>
+          <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/20">Verizon 5G MEC</span>
+        </div>
+        <p class="text-[11px] text-slate-400 font-medium">Campus Study Space Availability & Vital Sensing • UT Dallas</p>
+      </div>
+    </div>
+
+    <!-- Live Telemetry Badges -->
+    <div class="flex items-center space-x-3">
+      <div class="flex items-center space-x-2 bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 shadow-sm">
+        <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" id="conn-dot"></span>
+        <span class="text-xs font-semibold text-emerald-400 mono" id="conn-badge">ESP32-S3 Live • 921,600 baud</span>
+      </div>
+      <div class="hidden sm:flex items-center space-x-2 bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-300">
+        <span class="text-slate-400">Network:</span>
+        <span class="font-semibold text-sky-400 mono">CometNet 802.1X</span>
+      </div>
+      <button id="toggle-sim-btn" class="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
+        Simulate Event
+      </button>
+    </div>
+  </header>
+
+  <!-- MAIN DASHBOARD CONTENT -->
+  <main class="flex-1 p-5 max-w-7xl w-full mx-auto space-y-5">
+
+    <!-- KPI STATS CARDS -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+      
+      <!-- Desk & Seat Availability -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 relative">
+        <div class="flex justify-between items-start">
+          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Study Seat Availability</span>
+          <span class="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"/></svg>
+          </span>
+        </div>
+        <div class="mt-2.5 flex items-baseline space-x-2">
+          <span class="text-2xl sm:text-3xl font-extrabold text-white" id="stat-free-seats">0</span>
+          <span class="text-xs sm:text-sm font-semibold text-slate-400" id="stat-seats-subtitle">/ 4 Seats Free</span>
+        </div>
+        <div class="mt-2 flex items-center space-x-2">
+          <span class="w-2 h-2 rounded-full bg-emerald-400" id="stat-seat-dot"></span>
+          <span class="text-[11px] text-slate-400 truncate" id="stat-desk-desc">Calculating...</span>
+        </div>
+      </div>
+
+      <!-- People Count -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 relative">
+        <div class="flex justify-between items-start">
+          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">People Count</span>
+          <span class="p-1.5 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
+          </span>
+        </div>
+        <div class="mt-2.5 flex items-baseline space-x-2">
+          <span class="text-2xl sm:text-3xl font-extrabold text-white" id="stat-people-count">2</span>
+          <span class="text-xs sm:text-sm font-semibold text-slate-400">Occupants</span>
+        </div>
+        <div class="mt-2 flex items-center space-x-2">
+          <span class="text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/20" id="stat-motion-state">STATIONARY (STUDYING)</span>
+        </div>
+      </div>
+
+      <!-- Biological Human Vitals -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 relative">
+        <div class="flex justify-between items-start">
+          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Biological Vitals</span>
+          <span class="p-1.5 rounded-lg bg-rose-500/10 text-rose-400 border border-rose-500/20">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"/></svg>
+          </span>
+        </div>
+        <div class="mt-2.5 flex items-baseline space-x-2">
+          <span class="text-2xl sm:text-3xl font-extrabold text-emerald-400 mono" id="stat-bpm">16.4</span>
+          <span class="text-xs sm:text-sm font-semibold text-slate-400">BPM</span>
+        </div>
+        <div class="mt-2 flex items-center space-x-2">
+          <span class="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center space-x-1">
+            <span>●</span>
+            <span id="stat-human-verify">VERIFIED HUMAN</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Room Dimensions Card (Prominent & Clear) -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 relative">
+        <div class="flex justify-between items-start">
+          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Space Dimensions</span>
+          <span class="p-1.5 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"/></svg>
+          </span>
+        </div>
+        <div class="mt-2.5 flex items-baseline space-x-2">
+          <span class="text-2xl sm:text-3xl font-extrabold text-white">5.0 × 7.5</span>
+          <span class="text-xs sm:text-sm font-semibold text-slate-400">Meters</span>
+        </div>
+        <div class="mt-2 flex items-center justify-between text-[11px] text-slate-400">
+          <span>Area: 37.5 m² (403 sq ft)</span>
+          <span class="text-orange-400 font-semibold">ECSW Alcove</span>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- MAIN 2D ARCHITECTURAL FLOORPLAN -->
+    <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-2xl relative">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-800 gap-2">
+        <div>
+          <div class="flex items-center space-x-2.5">
+            <h2 class="text-base sm:text-lg font-bold text-white">Live 2D Space Layout & Study Desk Availability</h2>
+            <span class="text-xs font-semibold px-2.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 border border-amber-500/20 mono">
+              Room Size: 5.0m × 7.5m
+            </span>
+          </div>
+          <p class="text-xs text-slate-400 mt-0.5">Physical RF multipath reflections mapped across your current study room</p>
+        </div>
+        <!-- Legend -->
+        <div class="flex items-center space-x-3 text-xs font-medium">
+          <div class="flex items-center space-x-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+            <span class="text-slate-300">Available Desk</span>
+          </div>
+          <div class="flex items-center space-x-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
+            <span class="text-slate-300">Occupied (Studying)</span>
+          </div>
+          <div class="flex items-center space-x-1.5">
+            <span class="w-2.5 h-2.5 rounded bg-orange-600"></span>
+            <span class="text-slate-400">Orange Wall</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Architectural Canvas Container -->
+      <div class="mt-4 relative w-full h-[400px] bg-[#070a10] rounded-xl border border-slate-800/80 overflow-hidden flex items-center justify-center">
+        <canvas id="floorplanCanvas" width="900" height="400" class="w-full h-full object-contain cursor-pointer"></canvas>
+      </div>
+
+      <div class="mt-3 flex flex-wrap items-center justify-between text-xs text-slate-400 px-1 gap-2">
+        <div class="flex items-center space-x-2">
+          <span class="inline-block w-2 h-2 rounded-full bg-orange-500"></span>
+          <span>Tip: Click on any desk on the map to manually toggle occupancy during testing.</span>
+        </div>
+        <div class="mono text-[11px] text-slate-400" id="hysteresis-desc">
+          Occupancy Latch: Active (25s vacancy hold time)
+        </div>
+      </div>
+    </div>
+
+    <!-- LOWER TELEMETRY & SIGNALS PANEL -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      
+      <!-- Panel A: Extracted Respiration Sine Wave -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4">
+        <div class="flex items-center justify-between mb-2">
+          <div>
+            <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+              <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span>Live Chest Respiration Waveform (0.15 - 0.45 Hz)</span>
+            </h3>
+            <p class="text-[11px] text-slate-400">Extracted chest expansion micro-oscillation (UTD iBioRFCASL method)</p>
+          </div>
+          <span class="text-xs font-semibold px-2 py-1 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 mono" id="wave-bpm">
+            16.4 BPM
+          </span>
+        </div>
+        <div class="h-32 bg-[#070a10] rounded-xl border border-slate-800/80 p-1.5">
+          <canvas id="respWaveCanvas" width="500" height="120" class="w-full h-full"></canvas>
+        </div>
+      </div>
+
+      <!-- Panel B: 64 OFDM Subcarrier Profile -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4">
+        <div class="flex items-center justify-between mb-2">
+          <div>
+            <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+              <span class="w-2 h-2 rounded-full bg-sky-400"></span>
+              <span>OFDM Subcarrier Amplitude Profile (20 MHz Channel)</span>
+            </h3>
+            <p class="text-[11px] text-slate-400">Real-time subcarrier amplitudes across the active multipath envelope</p>
+          </div>
+          <span class="text-xs font-semibold px-2 py-1 rounded bg-sky-500/10 text-sky-400 border border-sky-500/20 mono">
+            Channel 1 • 2.412 GHz
+          </span>
+        </div>
+        <div class="h-32 bg-[#070a10] rounded-xl border border-slate-800/80 p-1.5">
+          <canvas id="subcarrierCanvas" width="500" height="120" class="w-full h-full"></canvas>
+        </div>
+      </div>
+
+    </div>
+
+  </main>
+
+  <!-- JAVASCRIPT WEBSOCKET & CANVAS ENGINE -->
+  <script>
+    // Safe Cross-Browser Rounded Rect Polyfill
+    function drawRoundedRect(ctx, x, y, width, height, radius) {
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.lineTo(x + width - radius, y);
+      ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
+      ctx.lineTo(x + width, y + height - radius);
+      ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
+      ctx.lineTo(x + radius, y + height);
+      ctx.quadraticCurveTo(x, y + height, x, y + height - radius);
+      ctx.lineTo(x, y + radius);
+      ctx.quadraticCurveTo(x, y, x + radius, y);
+      ctx.closePath();
+    }
+
+    // State
+    let liveState = {
+      presence: true,
+      motion_state: "STILL",
+      people_count: 2,
+      human_verified: true,
+      bpm: 16.4,
+      subcarriers: new Array(64).fill(20.0),
+      resp_wave: new Array(80).fill(0.0),
+      desks: [
+        { id: "desk_foreground", name: "Desk 1 (Foreground)", occupied: true, users: 1, x: 450, y: 280, w: 180, h: 75 },
+        { id: "desk_right", name: "Desk 2 (Orange Wall)", occupied: true, users: 1, x: 700, y: 160, w: 95, h: 70 },
+        { id: "desk_left", name: "Desk 3 (Rear Alcove)", occupied: false, users: 0, x: 130, y: 150, w: 95, h: 70 }
+      ],
+      room: { width_m: 5.0, length_m: 7.5 }
+    };
+
+    let isSimulating = false;
+
+    // Connect to Backend WebSocket
+    const wsUrl = `ws://${window.location.hostname || "localhost"}:8765`;
+    let ws = null;
+
+    function initWebSocket() {
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          document.getElementById("conn-badge").textContent = "ESP32-S3 Stream Connected";
+        };
+        ws.onmessage = (event) => {
+          if (!isSimulating) {
+            try {
+              const data = JSON.parse(event.data);
+              updateDashboard(data);
+            } catch (err) {}
+          }
+        };
+        ws.onerror = () => {
+          document.getElementById("conn-badge").textContent = "Demo Mode (Connecting...)";
+        };
+        ws.onclose = () => {
+          setTimeout(initWebSocket, 2000);
+        };
+      } catch (e) {}
+    }
+    initWebSocket();
+
+    // UI Updates
+    function updateDashboard(data) {
+      if (data.people_count !== undefined) liveState.people_count = data.people_count;
+      if (data.motion_state !== undefined) liveState.motion_state = data.motion_state;
+      if (data.human_verified !== undefined) liveState.human_verified = data.human_verified;
+      if (data.bpm !== undefined) liveState.bpm = data.bpm;
+      if (data.subcarriers && data.subcarriers.length) liveState.subcarriers = data.subcarriers;
+      if (data.resp_wave && data.resp_wave.length) liveState.resp_wave = data.resp_wave;
+
+      if (data.desks) {
+        liveState.desks[0].occupied = data.desks[0].occupied;
+        liveState.desks[1].occupied = data.desks[1].occupied;
+        liveState.desks[2].occupied = data.desks[2].occupied;
+      }
+
+      // Update hardware heartbeat in top bar
+      if (data.packet_rate_hz !== undefined && data.packet_count !== undefined) {
+        const dot = data.hardware_active ? "●" : "○";
+        const rateStr = data.hardware_active ? `${data.packet_rate_hz} Hz` : "Standby";
+        const badgeEl = document.getElementById("conn-badge");
+        badgeEl.textContent = `ESP32-S3 ${dot} ${rateStr} • ${data.packet_count} pkts`;
+        if (data.hardware_active) {
+          badgeEl.className = "text-xs font-semibold text-emerald-400 mono";
+          document.getElementById("conn-dot").className = "w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse";
+        } else {
+          badgeEl.className = "text-xs font-semibold text-amber-400 mono";
+          document.getElementById("conn-dot").className = "w-2.5 h-2.5 rounded-full bg-amber-500";
+        }
+      }
+
+      // Compute free seats across all 3 desks (Total 4 seats: 2 at Desk 1, 1 at Desk 2, 1 at Desk 3)
+      const d1Seats = liveState.desks[0].occupied ? (liveState.desks[0].users || (liveState.people_count >= 4 ? 2 : 1)) : 0;
+      const d2Seats = liveState.desks[1].occupied ? (liveState.desks[1].users || 1) : 0;
+      const d3Seats = liveState.desks[2].occupied ? (liveState.desks[2].users || 1) : 0;
+      const occupiedSeats = Math.min(4, d1Seats + d2Seats + d3Seats);
+      const freeSeats = Math.max(0, 4 - occupiedSeats);
+
+      const freeSeatsEl = document.getElementById("stat-free-seats");
+      if (freeSeatsEl) freeSeatsEl.textContent = freeSeats;
+
+      const freeDesks = liveState.desks.filter(d => !d.occupied).length;
+      const deskDescEl = document.getElementById("stat-desk-desc");
+      if (deskDescEl) {
+        deskDescEl.textContent = freeSeats === 0 
+          ? "All 4 study seats occupied (Full House)" 
+          : (freeDesks > 0 ? `${freeSeats} seat(s) open • ${liveState.desks.find(d => !d.occupied)?.name} Free` : `1 seat open at Desk 1`);
+      }
+
+      const seatDot = document.getElementById("stat-seat-dot");
+      if (seatDot) {
+        seatDot.className = freeSeats > 0 ? "w-2 h-2 rounded-full bg-emerald-400" : "w-2 h-2 rounded-full bg-rose-500 animate-pulse";
+      }
+
+      document.getElementById("stat-people-count").textContent = liveState.people_count;
+      document.getElementById("stat-motion-state").textContent = liveState.motion_state === "MOVEMENT" 
+        ? "ACTIVE MOVEMENT" 
+        : (liveState.motion_state === "STILL" ? "STATIONARY (STUDYING)" : "ROOM EMPTY");
+
+      document.getElementById("stat-bpm").textContent = liveState.bpm.toFixed(1);
+      document.getElementById("wave-bpm").textContent = `${liveState.bpm.toFixed(1)} BPM`;
+      
+      const verifyEl = document.getElementById("stat-human-verify");
+      if (liveState.human_verified) {
+        verifyEl.textContent = "VERIFIED HUMAN";
+        verifyEl.parentElement.className = "text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center space-x-1";
+      } else {
+        verifyEl.textContent = liveState.motion_state === "EMPTY" ? "ROOM VACANT" : "ANALYZING VITALS";
+        verifyEl.parentElement.className = "text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 flex items-center space-x-1";
+      }
+    }
+
+    // Toggle Simulation Mode Button
+    document.getElementById("toggle-sim-btn").addEventListener("click", () => {
+      isSimulating = !isSimulating;
+      document.getElementById("toggle-sim-btn").textContent = isSimulating ? "Stop Simulation" : "Simulate Event";
+      document.getElementById("toggle-sim-btn").classList.toggle("bg-rose-600");
+    });
+
+    // =================================================================
+    // CANVAS DRAWING ENGINE (Floorplan + Telemetry)
+    // =================================================================
+    const fpCanvas = document.getElementById("floorplanCanvas");
+    const fpCtx = fpCanvas.getContext("2d");
+
+    const waveCanvas = document.getElementById("respWaveCanvas");
+    const waveCtx = waveCanvas.getContext("2d");
+
+    const subCanvas = document.getElementById("subcarrierCanvas");
+    const subCtx = subCanvas.getContext("2d");
+
+    // Interactive Click on Desks to Manual Toggle
+    fpCanvas.addEventListener("click", (e) => {
+      const rect = fpCanvas.getBoundingClientRect();
+      const scaleX = fpCanvas.width / rect.width;
+      const scaleY = fpCanvas.height / rect.height;
+      const clickX = (e.clientX - rect.left) * scaleX;
+      const clickY = (e.clientY - rect.top) * scaleY;
+
+      const desks = [
+        { idx: 0, x: 450, y: 280, w: 180, h: 75 },
+        { idx: 1, x: 700, y: 160, w: 95, h: 70 },
+        { idx: 2, x: 130, y: 150, w: 95, h: 70 }
+      ];
+      for (const d of desks) {
+        if (Math.abs(clickX - d.x) < d.w / 2 && Math.abs(clickY - d.y) < d.h / 2) {
+          liveState.desks[d.idx].occupied = !liveState.desks[d.idx].occupied;
+          updateDashboard({});
+          break;
+        }
+      }
+    });
+
+    let animTime = 0;
+
+    function renderFloorplan() {
+      try {
+        animTime += 0.03;
+        const w = fpCanvas.width;
+        const h = fpCanvas.height;
+
+        fpCtx.clearRect(0, 0, w, h);
+
+        // Floor carpet (matching photo: gray carpet with reddish flecks)
+        fpCtx.fillStyle = "#121824";
+        fpCtx.fillRect(40, 20, w - 80, h - 40);
+
+        // Subtle carpet pattern lines
+        fpCtx.strokeStyle = "rgba(225, 60, 40, 0.07)";
+        fpCtx.lineWidth = 1.5;
+        for (let y = 30; y < h - 30; y += 18) {
+          fpCtx.beginPath();
+          fpCtx.moveTo(40, y);
+          fpCtx.lineTo(w - 40, y);
+          fpCtx.stroke();
+        }
+
+        // 1. RIGHT ACCENT WALL (The UT Dallas bright orange wall!)
+        fpCtx.fillStyle = "#ea580c";
+        fpCtx.fillRect(w - 65, 30, 22, h - 60);
+
+        // Orange wall warm light glow
+        const orangeGlow = fpCtx.createLinearGradient(w - 65, 0, w - 160, 0);
+        orangeGlow.addColorStop(0, "rgba(234, 88, 12, 0.25)");
+        orangeGlow.addColorStop(1, "rgba(234, 88, 12, 0)");
+        fpCtx.fillStyle = orangeGlow;
+        fpCtx.fillRect(w - 160, 30, 95, h - 60);
+
+        // 2. LEFT WALL (Solid light gray wall)
+        fpCtx.fillStyle = "#475569";
+        fpCtx.fillRect(40, 30, 16, h - 60);
+
+        // 3. TOP OPEN CORRIDOR (No door - leads to main elevator hallway)
+        fpCtx.fillStyle = "#1e293b";
+        fpCtx.fillRect(180, 20, w - 360, 15);
+        fpCtx.fillStyle = "#0f172a";
+        fpCtx.fillRect(250, 0, w - 500, 28);
+        
+        fpCtx.fillStyle = "#94a3b8";
+        fpCtx.font = "bold 11px Plus Jakarta Sans";
+        fpCtx.textAlign = "center";
+        fpCtx.fillText("▲ OPEN CORRIDOR / ELEVATOR LOBBY (NO DOOR)", w / 2, 16);
+
+        // Outer room dimension labels (Prominently rendered!)
+        fpCtx.fillStyle = "#fbbf24";
+        fpCtx.font = "bold 11px JetBrains Mono";
+        fpCtx.fillText("◄── 5.0 METERS (WIDTH) ──►", w / 2, h - 10);
+
+        fpCtx.save();
+        fpCtx.translate(22, h / 2);
+        fpCtx.rotate(-Math.PI / 2);
+        fpCtx.fillText("◄── 7.5 METERS (LENGTH) ──►", 0, 0);
+        fpCtx.restore();
+
+        // 4. RF SENSING RADAR NODE (ESP32-S3 Antenna)
+        const radarX = 90;
+        const radarY = h - 65;
+
+        // Pulsing RF Waves
+        fpCtx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+        fpCtx.lineWidth = 1.5;
+        const maxR = 260;
+        const wavePhase = (animTime * 45) % 80;
+        for (let r = wavePhase; r < maxR; r += 40) {
+          fpCtx.beginPath();
+          fpCtx.arc(radarX, radarY, r, -Math.PI / 2, 0.1);
+          fpCtx.stroke();
+        }
+
+        // Radar Device Box
+        fpCtx.fillStyle = "#0284c7";
+        fpCtx.beginPath();
+        fpCtx.arc(radarX, radarY, 7, 0, Math.PI * 2);
+        fpCtx.fill();
+        fpCtx.fillStyle = "#ffffff";
+        fpCtx.font = "bold 9px JetBrains Mono";
+        fpCtx.fillText("ESP32-S3", radarX, radarY + 18);
+
+        // 5. DRAW THE 3 STUDY TABLES (Matching photo layout)
+
+        // DESK 1: FOREGROUND TABLE (Large White Table with User Laptop & 2 Chairs)
+        const d1Occupied = liveState.desks[0].occupied;
+        const d1Users = liveState.desks[0].users !== undefined ? liveState.desks[0].users : (liveState.people_count >= 4 ? 2 : (d1Occupied ? 1 : 0));
+        drawStudyTable(
+          450, 280, 180, 75, 
+          "Desk 1 (Foreground)", 
+          d1Occupied,
+          2,
+          d1Users,
+          d1Users >= 2 ? "2 Students Seated" : "User Seated"
+        );
+
+        // DESK 2: RIGHT TABLE (Against Orange Wall, 1 Chair)
+        const d2Occupied = liveState.desks[1].occupied;
+        const d2Users = d2Occupied ? (liveState.desks[1].users !== undefined ? liveState.desks[1].users : 1) : 0;
+        drawStudyTable(
+          700, 160, 95, 70, 
+          "Desk 2 (Orange Wall)", 
+          d2Occupied,
+          1,
+          d2Users,
+          d2Occupied ? "Student Studying" : "Available"
+        );
+
+        // DESK 3: LEFT REAR TABLE (Against Left Gray Wall, 1 Chair)
+        const d3Occupied = liveState.desks[2].occupied;
+        const d3Users = d3Occupied ? (liveState.desks[2].users !== undefined ? liveState.desks[2].users : 1) : 0;
+        drawStudyTable(
+          130, 150, 95, 70, 
+          "Desk 3 (Rear Alcove)", 
+          d3Occupied,
+          1,
+          d3Users,
+          d3Occupied ? "Student Studying" : "Available"
+        );
+      } catch (err) {
+        console.error("Floorplan render error:", err);
+      }
+    }
+
+    function drawStudyTable(cx, cy, w, h, title, isOccupied, chairCount, userCount, subtitle) {
+      fpCtx.save();
+
+      // Shadow
+      fpCtx.fillStyle = "rgba(0, 0, 0, 0.5)";
+      fpCtx.fillRect(cx - w / 2 + 3, cy - h / 2 + 4, w, h);
+
+      // Tabletop (White clean surface as in photo)
+      fpCtx.fillStyle = "#f8fafc";
+      fpCtx.strokeStyle = isOccupied ? "#f43f5e" : "#10b981";
+      fpCtx.lineWidth = isOccupied ? 2.5 : 2;
+      drawRoundedRect(fpCtx, cx - w / 2, cy - h / 2, w, h, 8);
+      fpCtx.fill();
+      fpCtx.stroke();
+
+      // Table Center Text
+      fpCtx.fillStyle = "#0f172a";
+      fpCtx.font = "bold 11px Plus Jakarta Sans";
+      fpCtx.textAlign = "center";
+      fpCtx.fillText(title, cx, cy - 8);
+
+      // Status Badge on table
+      fpCtx.fillStyle = isOccupied ? "#ef4444" : "#10b981";
+      drawRoundedRect(fpCtx, cx - 38, cy + 4, 76, 18, 4);
+      fpCtx.fill();
+
+      fpCtx.fillStyle = "#ffffff";
+      fpCtx.font = "bold 9px Plus Jakarta Sans";
+      fpCtx.fillText(isOccupied ? "OCCUPIED" : "AVAILABLE", cx, cy + 16);
+
+      // Chairs & Seated Avatars (Total 4 seats across room)
+      if (chairCount === 2) {
+        const c1Occ = isOccupied && userCount >= 1;
+        const c2Occ = isOccupied && userCount >= 2;
+        drawChair(cx - 36, cy + h / 2 + 18, c1Occ, c1Occ ? "Seat 1 (You)" : "Seat 1 Free");
+        drawChair(cx + 36, cy + h / 2 + 18, c2Occ, c2Occ ? "Seat 2 (Occupied)" : "Seat 2 Free");
+      } else {
+        const cOcc = isOccupied && userCount >= 1;
+        drawChair(cx, cy + h / 2 + 18, cOcc, cOcc ? "Occupied" : "Free Seat");
+      }
+
+      fpCtx.restore();
+    }
+
+    function drawChair(x, y, occupied, label) {
+      fpCtx.save();
+      // Chair base
+      fpCtx.fillStyle = occupied ? "#475569" : "#334155";
+      fpCtx.strokeStyle = occupied ? "#f43f5e" : "#10b981";
+      fpCtx.lineWidth = 1.5;
+      fpCtx.beginPath();
+      fpCtx.arc(x, y, 11, 0, Math.PI * 2);
+      fpCtx.fill();
+      fpCtx.stroke();
+
+      if (occupied) {
+        // Human avatar glow
+        fpCtx.fillStyle = "#f43f5e";
+        fpCtx.beginPath();
+        fpCtx.arc(x, y, 6, 0, Math.PI * 2);
+        fpCtx.fill();
+
+        // Breathing ripple
+        fpCtx.strokeStyle = "rgba(244, 63, 94, 0.4)";
+        fpCtx.beginPath();
+        fpCtx.arc(x, y, 10 + Math.sin(animTime * 3) * 3, 0, Math.PI * 2);
+        fpCtx.stroke();
+      }
+
+      fpCtx.fillStyle = "#94a3b8";
+      fpCtx.font = "8.5px JetBrains Mono";
+      fpCtx.textAlign = "center";
+      fpCtx.fillText(label, x, y + 20);
+      fpCtx.restore();
+    }
+
+    // =================================================================
+    // RENDER RESPIRATION WAVEFORM
+    // =================================================================
+    function renderRespirationWave() {
+      try {
+        const w = waveCanvas.width;
+        const h = waveCanvas.height;
+        waveCtx.clearRect(0, 0, w, h);
+
+        // Center baseline
+        waveCtx.strokeStyle = "#1e293b";
+        waveCtx.lineWidth = 1;
+        waveCtx.beginPath();
+        waveCtx.moveTo(0, h / 2);
+        waveCtx.lineTo(w, h / 2);
+        waveCtx.stroke();
+
+        // Grid lines
+        waveCtx.strokeStyle = "rgba(255, 255, 255, 0.04)";
+        for (let x = 0; x < w; x += 50) {
+          waveCtx.beginPath();
+          waveCtx.moveTo(x, 0);
+          waveCtx.lineTo(x, h);
+          waveCtx.stroke();
+        }
+
+        // Waveform
+        waveCtx.strokeStyle = liveState.human_verified ? "#10b981" : "#38bdf8";
+        waveCtx.lineWidth = 2.4;
+        waveCtx.beginPath();
+
+        const waveData = liveState.resp_wave && liveState.resp_wave.length ? liveState.resp_wave : new Array(80).fill(0);
+        const len = waveData.length;
+        for (let i = 0; i < len; i++) {
+          const x = (i / (len - 1)) * w;
+          const y = h / 2 - waveData[i] * (h * 0.40);
+          if (i === 0) waveCtx.moveTo(x, y);
+          else waveCtx.lineTo(x, y);
+        }
+        waveCtx.stroke();
+      } catch (err) {
+        console.error("Waveform render error:", err);
+      }
+    }
+
+    // =================================================================
+    // RENDER SUBCARRIER SPECTRUM
+    // =================================================================
+    function renderSubcarriers() {
+      try {
+        const w = subCanvas.width;
+        const h = subCanvas.height;
+        subCtx.clearRect(0, 0, w, h);
+
+        const subs = liveState.subcarriers && liveState.subcarriers.length ? liveState.subcarriers : new Array(64).fill(15);
+        const n = subs.length;
+        const barW = (w / n) - 2;
+
+        for (let i = 0; i < n; i++) {
+          const x = i * (w / n);
+          const amp = subs[i];
+          const barH = (amp / 45.0) * (h - 8);
+          const y = h - barH;
+
+          // Null subcarriers
+          if ((i <= 6) || (i >= 31 && i <= 34) || (i >= 59)) {
+            subCtx.fillStyle = "#1e293b";
+          } else {
+            subCtx.fillStyle = "#38bdf8";
+          }
+
+          subCtx.fillRect(x, y, barW, barH);
+        }
+      } catch (err) {
+        console.error("Subcarriers render error:", err);
+      }
+    }
+
+    // Main 60 FPS animation loop
+    function animationLoop() {
+      renderFloorplan();
+      renderRespirationWave();
+      renderSubcarriers();
+      requestAnimationFrame(animationLoop);
+    }
+    requestAnimationFrame(animationLoop);
+  </script>
+</body>
+</html>
