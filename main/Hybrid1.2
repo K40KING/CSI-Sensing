@@ -1,0 +1,848 @@
+import collections
+import csv
+import os
+import queue
+import threading
+import time
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.stats import randint
+import serial
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import GroupKFold, RandomizedSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+# =====================================================================
+# 1. CONFIGURATION & THRESHOLDS
+# =====================================================================
+SERIAL_PORT = "COM3"
+BAUD_RATE = 921600
+MODEL_FILENAME = "csi_zone_model.pkl"
+DATASET_FILENAME = "csi_zone_dataset.csv"
+VALID_ZONES = ("ZONE_1", "ZONE_2", "ZONE_3")
+
+# Large-dataset training controls (preserves full CSV on disk)
+TRAIN_STRIDE = 5               # Use every 5th packet (~20 Hz from 100 Hz stream)
+MAX_SAMPLES_PER_ZONE = 4000    # Cap per-zone samples to balance zones & bound RAM
+TRAINING_N_JOBS = 2            # Avoid heavy multi-core memory bloat on large tables
+
+# Dynamic auto-calibration multipliers
+VAR_MOTION_MULTIPLIER = 3.5
+SPECTRAL_MOTION_MULTIPLIER = 4.0
+STD_STILL_MULTIPLIER = 1.8
+ENERGY_STILL_MULTIPLIER = 1.15
+
+# Default hysteresis thresholds
+VAR_MOTION_ENTER = 1.20
+VAR_MOTION_EXIT = 0.75
+STD_STILL_ENTER = 0.35
+STD_STILL_EXIT = 0.24
+DMEAN_MOTION_ENTER = 0.85
+DMEAN_MOTION_EXIT = 0.45
+ENERGY_STILL_ENTER = 435.0
+ENERGY_STILL_EXIT = 420.0
+SPECTRAL_MOTION_ENTER = 15.0
+SPECTRAL_MOTION_EXIT = 8.0
+
+# Signal hygiene, smoothing & inference pacing
+OUTLIER_GATE_THRESH = 4.50
+PLOT_SMOOTH_ALPHA = 0.35
+FEAT_SMOOTH_ALPHA = 0.30
+CONFIDENCE_THRESHOLD = 0.80
+MAX_CLIPPED_SAMPLES = 8
+LAST_ML_INTERVAL_S = 0.10
+MAX_FRAMES_PER_TICK = 40
+ZONE_ROLLING_WINDOW = 15
+
+# =====================================================================
+# 2. BUFFERS & STATE
+# =====================================================================
+history_size = 50
+num_subcarriers = 64
+median_win_size = 5
+
+raw_ring_buf = np.zeros((median_win_size, num_subcarriers), dtype=np.float32)
+smoothed_amp = np.zeros(num_subcarriers, dtype=np.float32)
+prev_smoothed_amp = np.zeros(num_subcarriers, dtype=np.float32)
+waterfall_data = np.zeros((history_size, num_subcarriers), dtype=np.float32)
+
+# Gain-compensated (pre-mean-scaling) amplitude & rolling subcarrier std buffer
+comp_ring_buf = np.zeros((ZONE_ROLLING_WINDOW, num_subcarriers), dtype=np.float32)
+smoothed_comp_amp = np.zeros(num_subcarriers, dtype=np.float32)
+
+packet_count = 0
+smoothed_variance = 0.0
+smoothed_dmean = 0.0
+smoothed_energy = 400.0
+smoothed_spectral_energy = 0.0
+smoothed_pdp = np.zeros(16, dtype=np.float32)
+smoothed_rssi = -55.0
+current_state = "EMPTY"
+prev_state = "EMPTY"
+
+baseline_calibrated = False
+last_seq = None
+
+active_subcarriers = np.r_[9:30, 35:56]
+null_subcarriers = np.r_[0:6, 31:34, 59:64]
+
+model_pipeline = None
+is_model_loaded = False
+is_training = False
+recording_state = "IDLE"
+countdown_end_time = 0.0
+current_label = "ZONE_1"
+session_counter = 0
+active_session_id = 0
+predicted_zone = "Unknown"
+last_ml_time = 0.0
+
+csv_file = None
+csv_writer = None
+state_lock = threading.Lock()
+zone_prediction_history = collections.deque(maxlen=15)
+
+
+def get_feature_columns():
+  n_act = len(active_subcarriers)
+  return (
+      [f"norm_sc_{i}" for i in range(n_act)]
+      + [f"comp_sc_{i}" for i in range(n_act)]
+      + [f"diff_sc_{i}" for i in range(n_act - 1)]
+      + [f"roll_std_sc_{i}" for i in range(n_act)]
+      + [
+          "spectral_energy",
+          "amp_std",
+          "amp_iqr",
+          "comp_mean",
+          "rssi_norm",
+      ]
+      + [f"pdp_{i}" for i in range(len(smoothed_pdp))]
+  )
+
+
+def build_feature_vector(
+    norm_amp_vec, comp_amp_vec, comp_history_buf, spec_energy, pdp_vec, rssi_val
+):
+  active_norm = norm_amp_vec[active_subcarriers].astype(np.float32)
+  active_comp = comp_amp_vec[active_subcarriers].astype(np.float32)
+  diff_amp = np.diff(active_norm).astype(np.float32)
+  roll_std = np.std(
+      comp_history_buf[:, active_subcarriers], axis=0, ddof=1
+  ).astype(np.float32)
+
+  amp_std = np.float32(np.std(active_comp))
+  q75, q25 = np.percentile(active_comp, [75, 25])
+  amp_iqr = np.float32(q75 - q25)
+  comp_mean = np.float32(np.mean(active_comp) / 50.0)
+  rssi_norm = np.float32(np.clip((float(rssi_val) + 95.0) / 70.0, 0.0, 1.5))
+
+  scalars = np.array(
+      [np.float32(spec_energy), amp_std, amp_iqr, comp_mean, rssi_norm],
+      dtype=np.float32,
+  )
+
+  return np.concatenate([
+      active_norm,
+      active_comp,
+      diff_amp,
+      roll_std,
+      scalars,
+      pdp_vec.astype(np.float32),
+  ])
+
+
+def reset_sensing_baseline(clear_seq=False):
+  global packet_count, baseline_calibrated, current_state, prev_state
+  global smoothed_amp, prev_smoothed_amp, raw_ring_buf, waterfall_data
+  global comp_ring_buf, smoothed_comp_amp
+  global smoothed_variance, smoothed_dmean, smoothed_energy
+  global smoothed_spectral_energy, smoothed_pdp, smoothed_rssi
+  global predicted_zone, last_seq
+
+  packet_count = 0
+  baseline_calibrated = False
+  current_state = "EMPTY"
+  prev_state = "EMPTY"
+  predicted_zone = "Unknown"
+  smoothed_rssi = -55.0
+  if clear_seq:
+    last_seq = None
+  raw_ring_buf.fill(0.0)
+  smoothed_amp.fill(0.0)
+  prev_smoothed_amp.fill(0.0)
+  waterfall_data.fill(0.0)
+  comp_ring_buf.fill(0.0)
+  smoothed_comp_amp.fill(0.0)
+  smoothed_variance = 0.0
+  smoothed_dmean = 0.0
+  smoothed_energy = 400.0
+  smoothed_spectral_energy = 0.0
+  smoothed_pdp.fill(0.0)
+  zone_prediction_history.clear()
+
+
+def init_csv_writer():
+  global csv_file, csv_writer, session_counter
+  if csv_file and not csv_file.closed:
+    csv_file.close()
+  expected_header = get_feature_columns() + ["session_id", "label"]
+  file_exists = os.path.exists(DATASET_FILENAME)
+  file_empty = (not file_exists) or (os.path.getsize(DATASET_FILENAME) == 0)
+
+  if not file_empty:
+    with open(DATASET_FILENAME, mode="r", newline="") as f_chk:
+      first_line = f_chk.readline().strip().split(",")
+    if first_line != expected_header:
+      backup_name = f"{DATASET_FILENAME}.bak_{int(time.time())}"
+      os.replace(DATASET_FILENAME, backup_name)
+      print(
+          f"[DATASET] Feature schema updated; backed up old CSV to '{backup_name}'."
+      )
+      file_empty = True
+
+  csv_file = open(DATASET_FILENAME, mode="a", newline="")
+  csv_writer = csv.writer(csv_file)
+  if file_empty:
+    csv_writer.writerow(expected_header)
+    csv_file.flush()
+    session_counter = 0
+  else:
+    try:
+      existing = pd.read_csv(DATASET_FILENAME, usecols=["session_id"])
+      if len(existing) > 0:
+        session_counter = int(existing["session_id"].max())
+    except Exception:
+      session_counter = 0
+
+
+def _prepare_grouped_dataset(df):
+  expected_cols = get_feature_columns()
+  required = expected_cols + ["session_id", "label"]
+  missing = [c for c in required if c not in df.columns]
+  if missing:
+    raise ValueError(
+        "Dataset columns do not match current 3-zone feature schema."
+    )
+
+  df = df[df["label"].isin(VALID_ZONES)].copy()
+  if len(df) < 30 or df["label"].nunique() < 2:
+    return None, None, None
+
+  rng = np.random.default_rng(42)
+  sampled_frames = []
+  for _, grp in df.groupby("label", sort=False):
+    strided = grp.iloc[:: max(1, TRAIN_STRIDE)]
+    if len(strided) > MAX_SAMPLES_PER_ZONE:
+      idx = np.sort(
+          rng.choice(len(strided), size=MAX_SAMPLES_PER_ZONE, replace=False)
+      )
+      strided = strided.iloc[idx]
+    sampled_frames.append(strided)
+
+  balanced_df = pd.concat(sampled_frames, axis=0)
+  X = balanced_df[expected_cols].to_numpy(dtype=np.float32)
+  y = balanced_df["label"].to_numpy()
+  groups = balanced_df["session_id"].to_numpy()
+  return X, y, groups
+
+
+def _train_worker():
+  global model_pipeline, is_model_loaded, is_training, csv_file, csv_writer
+  try:
+    with state_lock:
+      if csv_file and not csv_file.closed:
+        csv_file.flush()
+        csv_file.close()
+        csv_file = None
+        csv_writer = None
+
+    if not os.path.exists(DATASET_FILENAME):
+      print(f"[TRAINING ERROR] Dataset '{DATASET_FILENAME}' not found.")
+      return
+
+    print("[TRAINING] Loading 3-zone dataset with session grouping...")
+    df = pd.read_csv(DATASET_FILENAME)
+    X, y, groups = _prepare_grouped_dataset(df)
+    if X is None or len(X) < 30:
+      print("[TRAINING ERROR] Need at least 30 valid samples across zones.")
+      return
+
+    unique_classes, counts = np.unique(y, return_counts=True)
+    n_groups = int(len(np.unique(groups)))
+    summary = ", ".join(f"{c}: {n}" for c, n in zip(unique_classes, counts))
+    print(
+        f"[TRAINING] Fitting on {len(X)} real samples across {n_groups} "
+        f"sessions ({summary})..."
+    )
+
+    pipeline = Pipeline([
+        ("scaler", StandardScaler()),
+        ("classifier", HistGradientBoostingClassifier(random_state=42)),
+    ])
+
+    param_distributions = {
+        "classifier__max_iter": randint(120, 320),
+        "classifier__max_depth": randint(4, 12),
+        "classifier__learning_rate": [0.03, 0.05, 0.1, 0.15],
+        "classifier__min_samples_leaf": randint(15, 50),
+    }
+
+    if n_groups >= 2:
+      n_splits = min(5, n_groups)
+      cv = GroupKFold(n_splits=n_splits)
+      search = RandomizedSearchCV(
+          pipeline,
+          param_distributions=param_distributions,
+          n_iter=10,
+          cv=cv,
+          scoring="accuracy",
+          random_state=42,
+          n_jobs=TRAINING_N_JOBS,
+      )
+      search.fit(X, y, groups=groups)
+    else:
+      from sklearn.model_selection import StratifiedKFold
+
+      min_class_count = int(np.min(counts))
+      n_splits = min(5, max(2, min_class_count))
+      cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+      search = RandomizedSearchCV(
+          pipeline,
+          param_distributions=param_distributions,
+          n_iter=10,
+          cv=cv,
+          scoring="accuracy",
+          random_state=42,
+          n_jobs=TRAINING_N_JOBS,
+      )
+      search.fit(X, y)
+
+    with state_lock:
+      model_pipeline = search.best_estimator_
+      is_model_loaded = True
+    joblib.dump(model_pipeline, MODEL_FILENAME)
+    print(
+        f"[TRAINING SUCCESS] CV Accuracy: {search.best_score_ * 100:.2f}% "
+        f"| Saved '{MODEL_FILENAME}'"
+    )
+  except Exception as e:
+    print(f"[TRAINING ERROR] {e}")
+  finally:
+    with state_lock:
+      init_csv_writer()
+      is_training = False
+
+
+def trigger_model_training():
+  global is_training
+  with state_lock:
+    if is_training:
+      print("[TRAINING] Already in progress...")
+      return
+    is_training = True
+  threading.Thread(target=_train_worker, daemon=True).start()
+
+
+def calibrate_baseline(var_val, spec_val, energy_val):
+  global VAR_MOTION_ENTER, VAR_MOTION_EXIT
+  global SPECTRAL_MOTION_ENTER, SPECTRAL_MOTION_EXIT
+  global STD_STILL_ENTER, ENERGY_STILL_ENTER, baseline_calibrated
+
+  VAR_MOTION_ENTER = max(VAR_MOTION_ENTER, var_val * VAR_MOTION_MULTIPLIER)
+  VAR_MOTION_EXIT = VAR_MOTION_ENTER * 0.65
+  SPECTRAL_MOTION_ENTER = max(
+      SPECTRAL_MOTION_ENTER, spec_val * SPECTRAL_MOTION_MULTIPLIER
+  )
+  SPECTRAL_MOTION_EXIT = SPECTRAL_MOTION_ENTER * 0.55
+  STD_STILL_ENTER = max(
+      STD_STILL_ENTER, float(np.sqrt(var_val)) * STD_STILL_MULTIPLIER
+  )
+  ENERGY_STILL_ENTER = max(
+      ENERGY_STILL_ENTER, energy_val * ENERGY_STILL_MULTIPLIER
+  )
+  baseline_calibrated = True
+  print("\n[CALIBRATION SUCCESS] Empty-room baseline calibrated.")
+
+
+def parse_csi_line(raw_bytes):
+  if not raw_bytes:
+    return None
+  line = raw_bytes.decode("utf-8", errors="ignore").strip()
+  if not line.startswith("CSI_DATA"):
+    return None
+
+  idx1 = line.find("[")
+  idx2 = line.find("]")
+  if idx1 == -1 or idx2 == -1 or idx2 <= idx1:
+    return None
+
+  header_parts = line[:idx1].rstrip(",").split(",")
+  if len(header_parts) < 6:
+    return None
+
+  try:
+    seq = int(header_parts[1])
+    ts_us = int(header_parts[2])
+    rssi = int(header_parts[3])
+    gain_ready = int(header_parts[4])
+    csi_len_hdr = int(header_parts[5])
+  except ValueError:
+    return None
+
+  payload_str = line[idx1 + 1 : idx2].strip().rstrip(",")
+  if not payload_str:
+    return None
+
+  csi_raw = np.fromstring(payload_str, dtype=np.float32, sep=",")
+  if not np.all(np.isfinite(csi_raw)):
+    return None
+  if csi_raw.size != 128 or (csi_len_hdr > 0 and csi_raw.size != csi_len_hdr):
+    return None
+
+  clipped_count = int(np.sum((csi_raw >= 127.0) | (csi_raw <= -128.0)))
+  if clipped_count > MAX_CLIPPED_SAMPLES:
+    return None
+
+  return {
+      "seq": seq,
+      "ts_us": ts_us,
+      "rssi": rssi,
+      "gain_ready": gain_ready,
+      "csi_raw": csi_raw,
+  }
+
+
+def serial_reader_worker(ser, out_q, stop_evt):
+  while not stop_evt.is_set():
+    try:
+      raw_line = ser.readline()
+      if not raw_line:
+        continue
+      pkt = parse_csi_line(raw_line)
+      if pkt is not None:
+        if out_q.full():
+          try:
+            out_q.get_nowait()
+          except queue.Empty:
+            pass
+        out_q.put_nowait(pkt)
+    except Exception:
+      if stop_evt.is_set():
+        break
+
+
+if os.path.exists(MODEL_FILENAME):
+  try:
+    model_pipeline = joblib.load(MODEL_FILENAME)
+    is_model_loaded = True
+    print(f"[MODEL] Loaded '{MODEL_FILENAME}'.")
+  except Exception as e:
+    print(f"[MODEL] Failed to load model: {e}")
+
+with state_lock:
+  init_csv_writer()
+
+try:
+  s = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=0.05)
+  s.reset_input_buffer()
+except serial.SerialException as e:
+  raise SystemExit(f"Failed to open {SERIAL_PORT}: {e}")
+
+csi_queue = queue.Queue(maxsize=200)
+stop_reader = threading.Event()
+reader_thread = threading.Thread(
+    target=serial_reader_worker, args=(s, csi_queue, stop_reader), daemon=True
+)
+reader_thread.start()
+
+# =====================================================================
+# 3. VISUALIZATION & CONTROLS
+# =====================================================================
+plt.ion()
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 6.8))
+fig.canvas.manager.set_window_title("ESP32-S3 CSI Motion & 3-Zone Sensor")
+plt.subplots_adjust(top=0.84, hspace=0.38, bottom=0.09)
+
+status_banner = fig.text(
+    0.27,
+    0.93,
+    "CALIBRATING...",
+    fontsize=13,
+    fontweight="bold",
+    ha="center",
+    va="center",
+    bbox=dict(
+        boxstyle="square,pad=0.5", facecolor=(1.0, 0.85, 0.4), edgecolor="none"
+    ),
+)
+
+feature_banner = fig.text(
+    0.73,
+    0.93,
+    "Zone: -- | Var: -- | FreqEng: --",
+    fontsize=9,
+    fontweight="bold",
+    ha="center",
+    va="center",
+    bbox=dict(
+        boxstyle="square,pad=0.5", facecolor=(0.9, 0.9, 0.9), edgecolor="none"
+    ),
+)
+
+x_indices = np.arange(1, num_subcarriers + 1)
+(p_line,) = ax1.plot(
+    x_indices, np.zeros(num_subcarriers), linewidth=1.8, color=(0, 0.45, 0.74)
+)
+ax1.set_title("Real-Time CSI Subcarrier Amplitude (Gain-Compensated)")
+ax1.set_xlabel("Subcarrier Index (1-64)")
+ax1.set_ylabel("Normalized Amplitude")
+ax1.set_xlim(1, num_subcarriers)
+ax1.set_ylim(0, 45)
+ax1.grid(True)
+
+p_img = ax2.imshow(
+    waterfall_data,
+    aspect="auto",
+    vmin=0,
+    vmax=45,
+    extent=[1, num_subcarriers, history_size, 1],
+    cmap="viridis",
+)
+ax2.set_title("CSI Waterfall History (Last 50 Packets)")
+ax2.set_xlabel("Subcarrier Index (1-64)")
+ax2.set_ylabel(r"Packet History (Oldest $\rightarrow$ Newest)")
+
+fig.canvas.draw()
+fig.canvas.flush_events()
+last_draw_time = time.monotonic()
+
+
+def on_key(event):
+  global current_label, recording_state, countdown_end_time, session_counter, active_session_id
+  if event.key in ["1", "2", "3"]:
+    current_label = f"ZONE_{event.key}"
+    print(f"\n[LABEL] Target Zone -> {current_label}")
+  elif event.key == "c":
+    if recording_state == "IDLE":
+      session_counter += 1
+      active_session_id = session_counter
+      recording_state = "COUNTDOWN"
+      countdown_end_time = time.monotonic() + 3.0
+      print(
+          f"\n[RECORD] 3s countdown for '{current_label}' "
+          f"(session #{active_session_id})..."
+      )
+    else:
+      recording_state = "IDLE"
+      print("\n[RECORD] Stopped.")
+  elif event.key == "t":
+    print("\n[TRAIN] Queuing background 3-zone training...")
+    trigger_model_training()
+
+
+fig.canvas.mpl_connect("key_press_event", on_key)
+print("Keys: [1/2/3] Select Zone | [c] Start/Stop Recording | [t] Train Model")
+
+# =====================================================================
+# 4. MAIN PROCESSING & SENSING LOOP
+# =====================================================================
+try:
+  while plt.fignum_exists(fig.number):
+    try:
+      frames_to_process = []
+      while len(frames_to_process) < MAX_FRAMES_PER_TICK:
+        try:
+          frames_to_process.append(csi_queue.get_nowait())
+        except queue.Empty:
+          break
+
+      if not frames_to_process:
+        fig.canvas.flush_events()
+        time.sleep(0.005)
+        continue
+
+      for pkt in frames_to_process:
+        seq = pkt["seq"]
+        gain_ready = pkt["gain_ready"]
+        csi_raw = pkt["csi_raw"]
+
+        if last_seq is not None and seq < last_seq:
+          reset_sensing_baseline(clear_seq=True)
+        last_seq = seq
+
+        if gain_ready != 1:
+          if baseline_calibrated:
+            reset_sensing_baseline(clear_seq=False)
+          continue
+
+        csi_imag = csi_raw[0::2]
+        csi_real = csi_raw[1::2]
+
+        csi_complex = csi_real + 1j * csi_imag
+        csi_complex[null_subcarriers] = 0.0
+
+        comp_amp = np.hypot(csi_real, csi_imag).astype(np.float32)
+        comp_amp[null_subcarriers] = 0.0
+
+        pkt_mean = float(np.mean(comp_amp[active_subcarriers]))
+        if pkt_mean > 1.0:
+          norm_amp = (comp_amp / pkt_mean) * np.float32(20.0)
+        else:
+          continue
+
+        packet_count += 1
+
+        if packet_count == 1:
+          raw_ring_buf[:] = norm_amp
+          smoothed_amp = norm_amp.copy()
+          prev_smoothed_amp = norm_amp.copy()
+          waterfall_data[:] = norm_amp
+          comp_ring_buf[:] = comp_amp
+          smoothed_comp_amp = comp_amp.copy()
+          smoothed_rssi = float(pkt["rssi"])
+
+        if packet_count > median_win_size:
+          pkt_diff = float(
+              np.median(
+                  np.abs(norm_amp[active_subcarriers] - smoothed_amp[active_subcarriers])
+              )
+          )
+          if pkt_diff > OUTLIER_GATE_THRESH:
+            norm_amp = np.float32(0.90) * smoothed_amp + np.float32(0.10) * norm_amp
+
+        raw_ring_buf[:-1, :] = raw_ring_buf[1:, :]
+        raw_ring_buf[-1, :] = norm_amp
+
+        med_amp = np.median(raw_ring_buf, axis=0)
+        prev_smoothed_amp = smoothed_amp.copy()
+        smoothed_amp = (
+            np.float32(1.0 - PLOT_SMOOTH_ALPHA) * smoothed_amp
+            + np.float32(PLOT_SMOOTH_ALPHA) * med_amp
+        )
+
+        waterfall_data[:-1, :] = waterfall_data[1:, :]
+        waterfall_data[-1, :] = smoothed_amp
+
+        smoothed_comp_amp = (
+            np.float32(1.0 - FEAT_SMOOTH_ALPHA) * smoothed_comp_amp
+            + np.float32(FEAT_SMOOTH_ALPHA) * comp_amp
+        )
+        comp_ring_buf[:-1, :] = comp_ring_buf[1:, :]
+        comp_ring_buf[-1, :] = smoothed_comp_amp
+
+        subcarrier_vars = np.var(
+            waterfall_data[:, active_subcarriers], axis=0, ddof=1
+        )
+        raw_variance = float(np.median(subcarrier_vars))
+        raw_dmean = float(
+            np.mean(
+                np.abs(
+                    smoothed_amp[active_subcarriers]
+                    - prev_smoothed_amp[active_subcarriers]
+                )
+            )
+        )
+        raw_energy = float(np.mean(smoothed_amp[active_subcarriers] ** 2))
+
+        fft_complex = np.fft.rfft(waterfall_data[:, active_subcarriers], axis=0)
+        fft_mag = np.abs(fft_complex)
+        raw_spectral_energy = float(np.mean(fft_mag[1:, :] ** 2))
+
+        h_time = np.fft.ifft(csi_complex)
+        pdp_full = np.abs(h_time) ** 2
+        raw_pdp_summary = pdp_full[: len(smoothed_pdp)].astype(np.float32)
+
+        if packet_count >= history_size:
+          if packet_count == history_size:
+            smoothed_variance = raw_variance
+            smoothed_dmean = raw_dmean
+            smoothed_energy = raw_energy
+            smoothed_spectral_energy = raw_spectral_energy
+            smoothed_pdp = raw_pdp_summary.copy()
+            smoothed_rssi = float(pkt["rssi"])
+
+            if not baseline_calibrated:
+              calibrate_baseline(
+                  smoothed_variance, smoothed_spectral_energy, smoothed_energy
+              )
+          else:
+            smoothed_variance = (
+                1.0 - FEAT_SMOOTH_ALPHA
+            ) * smoothed_variance + FEAT_SMOOTH_ALPHA * raw_variance
+            smoothed_dmean = (
+                1.0 - FEAT_SMOOTH_ALPHA
+            ) * smoothed_dmean + FEAT_SMOOTH_ALPHA * raw_dmean
+            smoothed_energy = (
+                1.0 - FEAT_SMOOTH_ALPHA
+            ) * smoothed_energy + FEAT_SMOOTH_ALPHA * raw_energy
+            smoothed_spectral_energy = (
+                1.0 - FEAT_SMOOTH_ALPHA
+            ) * smoothed_spectral_energy + FEAT_SMOOTH_ALPHA * raw_spectral_energy
+            smoothed_pdp = (
+                np.float32(1.0 - FEAT_SMOOTH_ALPHA) * smoothed_pdp
+                + np.float32(FEAT_SMOOTH_ALPHA) * raw_pdp_summary
+            )
+            smoothed_rssi = (
+                1.0 - FEAT_SMOOTH_ALPHA
+            ) * smoothed_rssi + FEAT_SMOOTH_ALPHA * float(pkt["rssi"])
+
+        smoothed_std = float(np.sqrt(max(0.0, smoothed_variance)))
+
+        is_moving_enter = (
+            (smoothed_variance > VAR_MOTION_ENTER)
+            or (smoothed_dmean > DMEAN_MOTION_ENTER)
+            or (smoothed_spectral_energy > SPECTRAL_MOTION_ENTER)
+        )
+        is_moving_exit = (
+            (smoothed_variance < VAR_MOTION_EXIT)
+            and (smoothed_dmean < DMEAN_MOTION_EXIT)
+            and (smoothed_spectral_energy < SPECTRAL_MOTION_EXIT)
+        )
+
+        is_still_enter = (smoothed_std > STD_STILL_ENTER) or (
+            smoothed_energy > ENERGY_STILL_ENTER
+        )
+        is_still_exit = (smoothed_std < STD_STILL_EXIT) and (
+            smoothed_energy < ENERGY_STILL_EXIT
+        )
+
+        if current_state == "EMPTY":
+          if is_moving_enter:
+            current_state = "MOVEMENT"
+          elif is_still_enter:
+            current_state = "STILL"
+        elif current_state == "STILL":
+          if is_moving_enter:
+            current_state = "MOVEMENT"
+          elif is_still_exit:
+            current_state = "EMPTY"
+        elif current_state == "MOVEMENT":
+          if is_still_exit:
+            current_state = "EMPTY"
+          elif is_moving_exit:
+            current_state = "STILL"
+
+      now_time = time.monotonic()
+      if recording_state == "COUNTDOWN" and now_time >= countdown_end_time:
+        recording_state = "RECORDING"
+        print(
+            f"\n[RECORD] Recording '{current_label}' "
+            f"(session #{active_session_id})..."
+        )
+
+      if baseline_calibrated and packet_count >= history_size:
+        feature_vector = build_feature_vector(
+            smoothed_amp,
+            smoothed_comp_amp,
+            comp_ring_buf,
+            smoothed_spectral_energy,
+            smoothed_pdp,
+            smoothed_rssi,
+        )
+
+        with state_lock:
+          if recording_state == "RECORDING" and csv_writer and csv_file:
+            csv_writer.writerow(
+                list(feature_vector) + [active_session_id, current_label]
+            )
+            csv_file.flush()
+
+          active_model = model_pipeline
+          model_ready = is_model_loaded and (active_model is not None)
+
+        if current_state == "EMPTY":
+          predicted_zone = "None"
+          zone_prediction_history.clear()
+        elif model_ready and (now_time - last_ml_time) >= LAST_ML_INTERVAL_S:
+          last_ml_time = now_time
+          probabilities = active_model.predict_proba(
+              feature_vector.reshape(1, -1)
+          )[0]
+          max_prob_idx = int(np.argmax(probabilities))
+          if probabilities[max_prob_idx] >= CONFIDENCE_THRESHOLD:
+            zone_prediction_history.append(
+                active_model.classes_[max_prob_idx]
+            )
+
+          if len(zone_prediction_history) > 0:
+            most_common_zone, count = collections.Counter(
+                zone_prediction_history
+            ).most_common(1)[0]
+            if count >= 6:
+              predicted_zone = most_common_zone
+
+      state_changed = current_state != prev_state
+      if state_changed or (now_time - last_draw_time >= 0.05):
+        prev_state = current_state
+        train_tag = " [TRAINING...]" if is_training else ""
+        if not baseline_calibrated or packet_count < history_size:
+          pct = round(min(100, (packet_count / history_size) * 100))
+          status_banner.set_text(f"CALIBRATING ({pct}%){train_tag}")
+          status_banner.set_backgroundcolor((1.0, 0.85, 0.4))
+          feature_banner.set_text("Measuring empty room baseline...")
+        elif recording_state == "COUNTDOWN":
+          remaining = max(0, int(countdown_end_time - now_time) + 1)
+          status_banner.set_text(
+              f"GET READY [{current_label}] in {remaining}s{train_tag}"
+          )
+          status_banner.set_backgroundcolor((1.0, 0.65, 0.3))
+          feature_banner.set_text(
+              f"Target: {current_label} | [c] Record | [t] Train"
+          )
+        elif recording_state == "RECORDING":
+          status_banner.set_text(f"RECORDING [{current_label}]{train_tag}")
+          status_banner.set_backgroundcolor((1.0, 0.4, 0.4))
+          feature_banner.set_text(
+              f"Target: {current_label} | [c] Record | [t] Train"
+          )
+        else:
+          if current_state == "MOVEMENT":
+            status_banner.set_text(f"Presence: Yes | Motion: Moving{train_tag}")
+            status_banner.set_backgroundcolor((1.0, 0.4, 0.4))
+          elif current_state == "STILL":
+            status_banner.set_text(
+                f"Presence: Yes | Motion: Stationary{train_tag}"
+            )
+            status_banner.set_backgroundcolor((0.4, 0.8, 1.0))
+          else:
+            status_banner.set_text(f"Presence: No | Motion: Stationary{train_tag}")
+            status_banner.set_backgroundcolor((0.4, 1.0, 0.4))
+
+          feature_banner.set_text(
+              f"Zone: {predicted_zone} | Var: {smoothed_variance:.2f} | "
+              f"FreqEng: {smoothed_spectral_energy:.1f}"
+          )
+
+        plot_amp = np.full_like(smoothed_amp, np.nan)
+        plot_amp[active_subcarriers] = smoothed_amp[active_subcarriers]
+        p_line.set_ydata(plot_amp)
+        p_img.set_data(waterfall_data)
+
+        fig.canvas.draw_idle()
+        fig.canvas.flush_events()
+        last_draw_time = time.monotonic()
+      else:
+        fig.canvas.flush_events()
+
+    except Exception as e:
+      if not plt.fignum_exists(fig.number):
+        break
+      print(f"Loop warning: {e}")
+      fig.canvas.flush_events()
+
+except KeyboardInterrupt:
+  print("\nStopped by user.")
+finally:
+  stop_reader.set()
+  if "reader_thread" in locals() and reader_thread.is_alive():
+    reader_thread.join(timeout=1.0)
+  with state_lock:
+    if csv_file and not csv_file.closed:
+      csv_file.close()
+  if "s" in locals() and s.is_open:
+    s.close()
+  plt.close("all")
