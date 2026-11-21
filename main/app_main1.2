@@ -1,0 +1,270 @@
+#include <stdio.h>
+#include <string.h>
+#include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "nvs_flash.h"
+#include "esp_mac.h"
+#include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "rom/ets_sys.h"
+#include "ping/ping_sock.h"
+#include "driver/uart.h"
+#include "esp_csi_gain_ctrl.h"
+
+#if defined(CONFIG_HOME_WIFI_SSID)
+    #define WIFI_SSID_STR  CONFIG_HOME_WIFI_SSID
+    #define WIFI_PASS_STR  CONFIG_HOME_WIFI_PASSWORD
+#elif defined(CONFIG_ESP_WIFI_SSID)
+    #define WIFI_SSID_STR  CONFIG_ESP_WIFI_SSID
+    #define WIFI_PASS_STR  CONFIG_ESP_WIFI_PASSWORD
+#else
+    #define WIFI_SSID_STR  ""
+    #define WIFI_PASS_STR  ""
+#endif
+
+#define HIGH_SPEED_BAUD_RATE  921600
+#define PING_INTERVAL_MS      5
+#define CSI_GATE_US           10000
+#define CSI_LEN               128
+#define OUT_BUF_SIZE          800
+
+static const char *TAG = "csi_s3_zone";
+static SemaphoreHandle_t s_ip_acquired_sem = NULL;
+static esp_ip4_addr_t s_gateway_ip = {0};
+static uint8_t s_target_bssid[6] = {0};
+static int64_t s_last_csi_us = 0;
+static uint32_t s_csi_seq = 0;
+static volatile bool s_csi_active = false;
+static esp_ping_handle_t s_ping_handle = NULL;
+static char s_out_buf[OUT_BUF_SIZE];
+
+static inline int fast_itoa(char *dst, int8_t val)
+{
+    char *p = dst;
+    int v = val;
+    if (v < 0) {
+        *p++ = '-';
+        v = -v;
+    }
+    if (v >= 100) {
+        *p++ = (char)('0' + (v / 100));
+        v %= 100;
+        *p++ = (char)('0' + (v / 10));
+        *p++ = (char)('0' + (v % 10));
+    } else if (v >= 10) {
+        *p++ = (char)('0' + (v / 10));
+        *p++ = (char)('0' + (v % 10));
+    } else {
+        *p++ = (char)('0' + v);
+    }
+    return (int)(p - dst);
+}
+
+static void reset_csi_stream_state(bool reset_bssid)
+{
+    s_csi_active = false;
+    s_last_csi_us = 0;
+    s_csi_seq = 0;
+    if (reset_bssid) {
+        memset(s_target_bssid, 0, sizeof(s_target_bssid));
+    }
+    esp_csi_gain_ctrl_reset_rx_gain_baseline();
+}
+
+static void refresh_target_bssid_and_gain_baseline(void)
+{
+    wifi_ap_record_t ap_info = {0};
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        memcpy(s_target_bssid, ap_info.bssid, 6);
+    }
+    esp_csi_gain_ctrl_reset_rx_gain_baseline();
+    s_last_csi_us = 0;
+}
+
+static void stop_gateway_ping_if_running(void)
+{
+    if (s_ping_handle != NULL) {
+        esp_ping_stop(s_ping_handle);
+        esp_ping_delete_session(s_ping_handle);
+        s_ping_handle = NULL;
+    }
+}
+
+static void start_or_restart_gateway_ping(void)
+{
+    stop_gateway_ping_if_running();
+
+    esp_ping_config_t ping_config = ESP_PING_DEFAULT_CONFIG();
+    ping_config.target_addr.u_addr.ip4.addr = s_gateway_ip.addr;
+    ping_config.target_addr.type = ESP_IPADDR_TYPE_V4;
+    ping_config.interval_ms = PING_INTERVAL_MS;
+    ping_config.timeout_ms = 200;
+    ping_config.task_stack_size = 4096;
+    ping_config.count = 0;
+
+    esp_ping_callbacks_t cbs = {0};
+    ESP_ERROR_CHECK(esp_ping_new_session(&ping_config, &cbs, &s_ping_handle));
+    ESP_ERROR_CHECK(esp_ping_start(s_ping_handle));
+}
+
+static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
+{
+    (void)ctx;
+    if (!s_csi_active || !info || !info->buf || info->len < CSI_LEN) {
+        return;
+    }
+
+    const wifi_pkt_rx_ctrl_t *rx_ctrl = &info->rx_ctrl;
+    if (rx_ctrl->rx_state != 0 || memcmp(info->mac, s_target_bssid, 6) != 0) {
+        return;
+    }
+
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_csi_us) < CSI_GATE_US) {
+        return;
+    }
+    s_last_csi_us = now_us;
+
+    if (info->first_word_invalid) {
+        memset(info->buf, 0, 4);
+    }
+
+    uint8_t agc_gain = 0;
+    int8_t fft_gain = 0;
+    float comp_gain = 1.0f;
+    esp_csi_gain_ctrl_get_rx_gain(rx_ctrl, &agc_gain, &fft_gain);
+
+    rx_gain_status_t gain_status = esp_csi_gain_ctrl_get_gain_status();
+    if (gain_status == RX_GAIN_COLLECT) {
+        esp_csi_gain_ctrl_record_rx_gain(agc_gain, fft_gain);
+    } else if (gain_status == RX_GAIN_READY) {
+        esp_csi_gain_ctrl_compensate_rx_gain(info->buf, CSI_LEN, false,
+                                               &comp_gain, agc_gain, fft_gain);
+    }
+
+    int gain_ready = (gain_status == RX_GAIN_READY) ? 1 : 0;
+    int offset = snprintf(s_out_buf, sizeof(s_out_buf),
+                          "CSI_DATA,%u,%u,%d,%d,%d,[",
+                          (unsigned int)s_csi_seq++,
+                          (unsigned int)rx_ctrl->timestamp,
+                          (int)rx_ctrl->rssi,
+                          gain_ready,
+                          CSI_LEN);
+    if (offset < 0 || offset >= (int)sizeof(s_out_buf)) {
+        return;
+    }
+
+    for (int i = 0; i < CSI_LEN; i++) {
+        if (offset + 6 >= (int)sizeof(s_out_buf)) {
+            return;
+        }
+        offset += fast_itoa(&s_out_buf[offset], (int8_t)info->buf[i]);
+        s_out_buf[offset++] = (i == CSI_LEN - 1) ? ']' : ',';
+    }
+
+    if (offset + 2 >= (int)sizeof(s_out_buf)) {
+        return;
+    }
+    s_out_buf[offset++] = '\n';
+    s_out_buf[offset] = '\0';
+
+    ets_printf("%s", s_out_buf);
+}
+
+static void on_wifi_or_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        reset_csi_stream_state(true);
+        esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        reset_csi_stream_state(false);
+        refresh_target_bssid_and_gain_baseline();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        reset_csi_stream_state(true);
+        stop_gateway_ping_if_running();
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
+        s_gateway_ip = ev->ip_info.gw;
+        refresh_target_bssid_and_gain_baseline();
+        start_or_restart_gateway_ping();
+        s_csi_active = true;
+        if (s_ip_acquired_sem != NULL) {
+            xSemaphoreGive(s_ip_acquired_sem);
+        }
+    }
+}
+
+static void connect_home_wifi(void)
+{
+    s_ip_acquired_sem = xSemaphoreCreateBinary();
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &on_wifi_or_ip_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &on_wifi_or_ip_event, NULL));
+
+    wifi_config_t sta_cfg = {0};
+    strncpy((char *)sta_cfg.sta.ssid, WIFI_SSID_STR, sizeof(sta_cfg.sta.ssid) - 1);
+    strncpy((char *)sta_cfg.sta.password, WIFI_PASS_STR, sizeof(sta_cfg.sta.password) - 1);
+    sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "Connecting to SSID '%s'...", WIFI_SSID_STR);
+    xSemaphoreTake(s_ip_acquired_sem, portMAX_DELAY);
+}
+
+static void csi_init(void)
+{
+    refresh_target_bssid_and_gain_baseline();
+
+    wifi_csi_config_t csi_config = {
+        .lltf_en           = true,
+        .htltf_en          = false,
+        .stbc_htltf2_en    = false,
+        .ltf_merge_en      = false,
+        .channel_filter_en = true,
+        .manu_scale        = false,
+        .shift             = false,
+    };
+
+    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(false));
+    ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csi_config));
+    ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(wifi_csi_rx_cb, NULL));
+    s_csi_active = true;
+    ESP_ERROR_CHECK(esp_wifi_set_csi(true));
+}
+
+void app_main(void)
+{
+    uart_set_baudrate(UART_NUM_0, HIGH_SPEED_BAUD_RATE);
+
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    connect_home_wifi();
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    csi_init();
+    start_or_restart_gateway_ping();
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
